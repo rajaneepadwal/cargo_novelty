@@ -1,0 +1,176 @@
+{
+  "dataset_name": "xray-baggage",
+  "description": "Explicit training-side exclusion manifest for the 13 confirmed cross-split perceptual near-duplicate image pairs (9 train-valid, 4 train-test) in xray-baggage. Validation and test counterparts are retained.",
+  "detection_criteria": "256-bit perceptual dHash Hamming distance <= 10 verified by pixel correlation >= 0.98 or MAE <= 2.0",
+  "exclusions": [
+    {
+      "split": "train",
+      "filename": "024594_jpg.rf.2accf7b7f9266e1d052e27253d7dfec1.jpg",
+      "counterpart_split": "valid",
+      "counterpart_filename": "020408_jpg.rf.2ba4a4d125b4469864f9f489b50e43af.jpg",
+      "class_id": "0",
+      "evidence": {
+        "dhash256_dist": 3,
+        "mae": 0.58,
+        "corr": 0.9995
+      },
+      "reason": "Confirmed cross-split perceptual near-duplicate of valid/020408_jpg.rf.2ba4a4d125b4469864f9f489b50e43af.jpg; excluded from train to prevent leakage while retaining evaluation sample."
+    },
+    {
+      "split": "train",
+      "filename": "034776_jpg.rf.f4cb293ad51d2d43d1e2e737088a049f.jpg",
+      "counterpart_split": "valid",
+      "counterpart_filename": "028541_jpg.rf.ff50e75816fc6a57e7b0df20d1320efd.jpg",
+      "class_id": "3",
+      "evidence": {
+        "dhash256_dist": 0,
+        "mae": 0.32,
+        "corr": 0.9994
+      },
+      "reason": "Confirmed cross-split perceptual near-duplicate of valid/028541_jpg.rf.ff50e75816fc6a57e7b0df20d1320efd.jpg; excluded from train to prevent leakage while retaining evaluation sample."
+    },
+    {
+      "split": "train",
+      "filename": "025990_jpg.rf.069b504b1404b4132e78684252d40c0f.jpg",
+      "counterpart_split": "valid",
+      "counterpart_filename": "028972_jpg.rf.1784ee05d4d9760a6c70f5e3609083d1.jpg",
+      "class_id": "4",
+      "evidence": {
+        "dhash256_dist": 0,
+        "mae": 0.48,
+        "corr": 0.9994
+      },
+      "reason": "Confirmed cross-split perceptual near-duplicate of valid/028972_jpg.rf.1784ee05d4d9760a6c70f5e3609083d1.jpg (with matching annotation hash); excluded from train to prevent leakage while retaining evaluation sample."
+    },
+    {
+      "split": "train",
+      "filename": "035109_jpg.rf.9954f2d7cf339f0d1766a61b7054e1d4.jpg",
+      "counterpart_split": "valid",
+      "counterpart_filename": "031487_jpg.rf.0a373b892698d5b42548170633698670.jpg",
+      "class_id": "3",
+      "evidence": {
+        "dhash256_dist": 0,
+        "mae": 0.21,
+        "corr": 0.9996
+      },
+      "reason": "Confirmed cross-split perceptual near-duplicate of valid/031487_jpg.rf.0a373b892698d5b42548170633698670.jpg; excluded from train to prevent leakage while retaining evaluation sample."
+    },
+    {
+      "split": "train",
+      "filename": "029796_jpg.rf.8566824595092fb453d788ed71641b96.jpg",
+      "counterpart_split": "valid",
+      "counterpart_filename": "035063_jpg.rf.6a865fcbc0a23e51be014bec33a1881f.jpg",
+      "class_id": "4",
+      "evidence": {
+        "dhash256_dist": 1,
+        "mae": 0.59,
+        "corr": 0.9995
+      },
+      "reason": "Confirmed cross-split perceptual near-duplicate of valid/035063_jpg.rf.6a865fcbc0a23e51be014bec33a1881f.jpg; excluded from train to prevent leakage while retaining evaluation sample."
+    },
+    {
+      "split": "train",
+      "filename": "039787_jpg.rf.9aa35efd75bb68313dcdff2af93b61cd.jpg",
+      "counterpart_split": "valid",
+      "counterpart_filename": "037173_jpg.rf.14be2a492ce49cd7b2c60b2dd57c87f5.jpg",
+      "class_id": "1",
+      "evidence": {
+        "dhash256_dist": 5,
+        "mae": 0.82,
+        "corr": 0.9996
+      },
+      "reason": "Confirmed cross-split perceptual near-duplicate of valid/037173_jpg.rf.14be2a492ce49cd7b2c60b2dd57c87f5.jpg; excluded from train to prevent leakage while retaining evaluation sample."
+    },
+    {
+      "split": "train",
+      "filename": "037476_jpg.rf.dbc29f1f266b071e5a48281ba02d84cf.jpg",
+      "counterpart_split": "valid",
+      "counterpart_filename": "039961_jpg.rf.c983a5afb02d6217dfabf9f9b667158e.jpg",
+      "class_id": "4",
+      "evidence": {
+        "dhash256_dist": 2,
+        "mae": 0.18,
+        "corr": 0.9994
+      },
+      "reason": "Confirmed cross-split perceptual near-duplicate of valid/039961_jpg.rf.c983a5afb02d6217dfabf9f9b667158e.jpg; excluded from train to prevent leakage while retaining evaluation sample."
+    },
+    {
+      "split": "train",
+      "filename": "042798_jpg.rf.1e16bebdd2ec91f40f376fad21fafcef.jpg",
+      "counterpart_split": "valid",
+      "counterpart_filename": "040865_jpg.rf.2659c3c6a60c8ca49987065a0b48b5d8.jpg",
+      "class_id": "4",
+      "evidence": {
+        "dhash256_dist": 2,
+        "mae": 0.58,
+        "corr": 0.9996
+      },
+      "reason": "Confirmed cross-split perceptual near-duplicate of valid/040865_jpg.rf.2659c3c6a60c8ca49987065a0b48b5d8.jpg; excluded from train to prevent leakage while retaining evaluation sample."
+    },
+    {
+      "split": "train",
+      "filename": "042459_jpg.rf.dd605b7f58fb6b25ae0affcb9a950160.jpg",
+      "counterpart_split": "valid",
+      "counterpart_filename": "042105_jpg.rf.89533c5653262d9d0fe49d91b06c60e6.jpg",
+      "class_id": "3",
+      "evidence": {
+        "dhash256_dist": 0,
+        "mae": 0.6,
+        "corr": 0.9996
+      },
+      "reason": "Confirmed cross-split perceptual near-duplicate of valid/042105_jpg.rf.89533c5653262d9d0fe49d91b06c60e6.jpg; excluded from train to prevent leakage while retaining evaluation sample."
+    },
+    {
+      "split": "train",
+      "filename": "035803_jpg.rf.3c03f0e4e4baaec030a83ced34c38568.jpg",
+      "counterpart_split": "test",
+      "counterpart_filename": "030845_jpg.rf.09690cb3c403f60e3d4db92c8dc8dd31.jpg",
+      "class_id": "1",
+      "evidence": {
+        "dhash256_dist": 3,
+        "mae": 0.52,
+        "corr": 0.9994
+      },
+      "reason": "Confirmed cross-split perceptual near-duplicate of test/030845_jpg.rf.09690cb3c403f60e3d4db92c8dc8dd31.jpg; excluded from train to prevent leakage while retaining evaluation sample."
+    },
+    {
+      "split": "train",
+      "filename": "034799_jpg.rf.2d1a475ac3ca53a6d9b6aa8ee4206059.jpg",
+      "counterpart_split": "test",
+      "counterpart_filename": "031215_jpg.rf.d41b45ac557e0be58621f3c78bdf09cf.jpg",
+      "class_id": "1",
+      "evidence": {
+        "dhash256_dist": 3,
+        "mae": 0.63,
+        "corr": 0.9994
+      },
+      "reason": "Confirmed cross-split perceptual near-duplicate of test/031215_jpg.rf.d41b45ac557e0be58621f3c78bdf09cf.jpg; excluded from train to prevent leakage while retaining evaluation sample."
+    },
+    {
+      "split": "train",
+      "filename": "038446_jpg.rf.3166ad25b35f6366c1fe09fd6fe89c18.jpg",
+      "counterpart_split": "test",
+      "counterpart_filename": "039331_jpg.rf.dc1baf86ead48374953b7b0e257be698.jpg",
+      "class_id": "4",
+      "evidence": {
+        "dhash256_dist": 2,
+        "mae": 0.46,
+        "corr": 0.9995
+      },
+      "reason": "Confirmed cross-split perceptual near-duplicate of test/039331_jpg.rf.dc1baf86ead48374953b7b0e257be698.jpg; excluded from train to prevent leakage while retaining evaluation sample."
+    },
+    {
+      "split": "train",
+      "filename": "042646_jpg.rf.9766457aba6750e9fc76e83c5b726bce.jpg",
+      "counterpart_split": "test",
+      "counterpart_filename": "040863_jpg.rf.1e9ecd78fce4148c991119892a6c3e32.jpg",
+      "class_id": "4",
+      "evidence": {
+        "dhash256_dist": 9,
+        "mae": 0.87,
+        "corr": 0.9945
+      },
+      "reason": "Confirmed cross-split perceptual near-duplicate of test/040863_jpg.rf.1e9ecd78fce4148c991119892a6c3e32.jpg; excluded from train to prevent leakage while retaining evaluation sample."
+    }
+  ]
+}
