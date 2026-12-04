@@ -111,42 +111,63 @@ class MetaXRayEncoder(nn.Module):
         backbone_name: str = "resnet18",
         embedding_dim: int = EMBEDDING_DIM,
         use_pretrained: bool = True,
+        use_projector: bool = True,
+        strict_pretrained: bool = True,
     ) -> None:
         super().__init__()
         self.backbone_name = backbone_name
-        self.embedding_dim = embedding_dim
+        self.use_projector = bool(use_projector)
+        self.strict_pretrained = bool(strict_pretrained)
+        self.use_pretrained = False
+        self.pretrained_weights: str | None = None
 
         if backbone_name == "resnet18":
-            weights = None
             if use_pretrained:
                 try:
                     weights = models.ResNet18_Weights.DEFAULT
-                except Exception:
-                    weights = None
-            try:
-                backbone = models.resnet18(weights=weights)
-            except Exception:
+                    backbone = models.resnet18(weights=weights)
+                    self.use_pretrained = True
+                    self.pretrained_weights = getattr(weights, "name", None) or str(weights)
+                except Exception as exc:
+                    if strict_pretrained:
+                        raise RuntimeError(
+                            "Failed to load ImageNet-pretrained ResNet18 weights "
+                            f"(strict_pretrained=True): {exc}"
+                        ) from exc
+                    backbone = models.resnet18(weights=None)
+            else:
                 backbone = models.resnet18(weights=None)
             in_features = backbone.fc.in_features
             backbone.fc = nn.Identity()
             self.backbone = backbone
             self.backbone_dim = in_features
         else:
+            if use_pretrained and strict_pretrained:
+                raise ValueError(
+                    f"Backbone '{backbone_name}' has no ImageNet-pretrained weights "
+                    "(use backbone_name='resnet18' or use_pretrained=False)."
+                )
             self.backbone = LightConvBackbone()
             self.backbone_dim = self.backbone.out_dim
 
-        self.projector = nn.Sequential(
-            nn.Linear(self.backbone_dim, 256),
-            nn.BatchNorm1d(256),
-            nn.ReLU(inplace=True),
-            nn.Linear(256, embedding_dim),
-        )
+        if self.use_projector:
+            self.projector: nn.Module = nn.Sequential(
+                nn.Linear(self.backbone_dim, 256),
+                nn.BatchNorm1d(256),
+                nn.ReLU(inplace=True),
+                nn.Linear(256, embedding_dim),
+            )
+            self.embedding_dim = embedding_dim
+        else:
+            self.projector = nn.Identity()
+            self.embedding_dim = self.backbone_dim
+
         self.logit_scale = nn.Parameter(torch.tensor(16.0))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         feats = self.backbone(x)
-        proj = self.projector(feats)
-        return F.normalize(proj, p=2, dim=-1)
+        out = self.projector(feats) if self.use_projector else feats
+        return F.normalize(out, p=2, dim=-1)
 
 
 def _tensor_from_pil(img: Image.Image, train: bool = False) -> torch.Tensor:
@@ -174,6 +195,7 @@ def _compute_prototypes(
     class_records: dict[str, list[dict[str, Any]]],
     device: torch.device,
     flip_aug: bool = True,
+    batch_size: int = 64,
 ) -> dict[str, torch.Tensor]:
     model.eval()
     prototypes: dict[str, torch.Tensor] = {}
@@ -181,12 +203,17 @@ def _compute_prototypes(
         for cname, recs in class_records.items():
             if not recs:
                 continue
-            batch = _tensor_batch_from_records(recs, train=False).to(device)
-            emb = model(batch)
-            if flip_aug:
-                emb_flip = model(torch.flip(batch, dims=[3]))
-                emb = F.normalize((emb + emb_flip) * 0.5, p=2, dim=-1)
-            proto = F.normalize(emb.mean(dim=0, keepdim=True), p=2, dim=-1).squeeze(0).cpu()
+            embs: list[torch.Tensor] = []
+            for start in range(0, len(recs), batch_size):
+                chunk = recs[start : start + batch_size]
+                batch = _tensor_batch_from_records(chunk, train=False).to(device)
+                emb = model(batch)
+                if flip_aug:
+                    emb_flip = model(torch.flip(batch, dims=[3]))
+                    emb = F.normalize((emb + emb_flip) * 0.5, p=2, dim=-1)
+                embs.append(emb)
+            all_emb = torch.cat(embs, dim=0)
+            proto = F.normalize(all_emb.mean(dim=0, keepdim=True), p=2, dim=-1).squeeze(0).cpu()
             prototypes[cname] = proto
     return prototypes
 
@@ -200,6 +227,7 @@ def train_episodic_meta_model(
     q_query: int = 4,
     learning_rate: float = 5e-4,
     use_pretrained: bool = True,
+    strict_pretrained: bool = True,
     seed: int = 42,
     max_per_class: int = 400,
     progress_cb: Callable[[int, int, dict[str, float]], None] | None = None,
@@ -239,6 +267,8 @@ def train_episodic_meta_model(
         backbone_name=backbone_name,
         embedding_dim=EMBEDDING_DIM,
         use_pretrained=use_pretrained,
+        use_projector=True,
+        strict_pretrained=strict_pretrained,
     ).to(device)
 
     if backbone_name == "resnet18":
@@ -335,8 +365,11 @@ def train_episodic_meta_model(
     payload = {
         "model_kind": "meta_xray_episodic",
         "backbone_name": backbone_name,
-        "embedding_dim": EMBEDDING_DIM,
-        "use_pretrained": False,
+        "embedding_dim": model.embedding_dim,
+        "use_pretrained": model.use_pretrained,
+        "strict_pretrained": model.strict_pretrained,
+        "pretrained_weights": model.pretrained_weights,
+        "use_projector": model.use_projector,
         "state_dict": {k: v.cpu() for k, v in model.state_dict().items()},
         "base_classes": base_classes,
         "novel_classes": [],
@@ -366,6 +399,7 @@ def train_conventional_classifier(
     batch_size: int = 32,
     learning_rate: float = 5e-4,
     use_pretrained: bool = True,
+    strict_pretrained: bool = True,
     seed: int = 42,
     max_per_class: int = 300,
 ) -> dict[str, Any]:
@@ -395,6 +429,8 @@ def train_conventional_classifier(
         backbone_name=backbone_name,
         embedding_dim=EMBEDDING_DIM,
         use_pretrained=use_pretrained,
+        use_projector=True,
+        strict_pretrained=strict_pretrained,
     ).to(device)
     if backbone_name == "resnet18":
         for name, param in model.backbone.named_parameters():
@@ -432,8 +468,11 @@ def train_conventional_classifier(
     payload = {
         "model_kind": "conventional_baseline",
         "backbone_name": backbone_name,
-        "embedding_dim": EMBEDDING_DIM,
-        "use_pretrained": False,
+        "embedding_dim": model.embedding_dim,
+        "use_pretrained": model.use_pretrained,
+        "strict_pretrained": model.strict_pretrained,
+        "pretrained_weights": model.pretrained_weights,
+        "use_projector": model.use_projector,
         "state_dict": {k: v.cpu() for k, v in model.state_dict().items()},
         "head_state_dict": {k: v.cpu() for k, v in classifier_head.state_dict().items()},
         "head_classes": list(base_classes),
@@ -448,6 +487,99 @@ def train_conventional_classifier(
     return {"checkpoint_path": str(checkpoint_path.resolve()), "base_classes": base_classes}
 
 
+def build_pretrained_prototype_baseline(
+    manifest_path: Path,
+    checkpoint_path: Path,
+    backbone_name: str = "resnet18",
+    use_pretrained: bool = True,
+    strict_pretrained: bool = True,
+    seed: int = 42,
+    max_per_class: int = 400,
+) -> dict[str, Any]:
+    """
+    Build a non-meta-learned, frozen ImageNet-pretrained ResNet18 prototype baseline
+    using direct L2-normalized 512-d backbone features without a projection MLP or training.
+    """
+    if backbone_name != "resnet18":
+        raise ValueError(
+            f"pretrained_resnet18_prototype baseline requires backbone_name='resnet18'; got '{backbone_name}'."
+        )
+
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    base_classes: list[str] = manifest["base_classes"]
+    if not base_classes:
+        raise ValueError("Manifest contains no base_classes for prototype construction.")
+
+    rng = random.Random(seed)
+    train_by_cls: dict[str, list[dict[str, Any]]] = {c: [] for c in base_classes}
+    for rec in manifest["rois"]["train"]:
+        if rec["role"] == "base" and rec["class_name"] in train_by_cls:
+            train_by_cls[rec["class_name"]].append(rec)
+
+    val_by_cls: dict[str, list[dict[str, Any]]] = {c: [] for c in base_classes}
+    for rec in manifest["rois"]["val"]:
+        if rec["role"] == "base" and rec["class_name"] in val_by_cls:
+            val_by_cls[rec["class_name"]].append(rec)
+
+    for c in base_classes:
+        if not train_by_cls[c]:
+            raise ValueError(f"Base class '{c}' has no training RoIs for prototype construction.")
+        if len(train_by_cls[c]) > max_per_class:
+            rng.shuffle(train_by_cls[c])
+            train_by_cls[c] = train_by_cls[c][:max_per_class]
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model = MetaXRayEncoder(
+        backbone_name="resnet18",
+        use_pretrained=use_pretrained,
+        use_projector=False,
+        strict_pretrained=strict_pretrained,
+    ).to(device)
+    model.eval()
+    for param in model.parameters():
+        param.requires_grad = False
+
+    base_prototypes = _compute_prototypes(model, train_by_cls, device, flip_aug=True)
+    val_eval = evaluate_prototype_classifier(
+        model=model,
+        prototypes=base_prototypes,
+        records=[r for c in base_classes for r in val_by_cls[c][:120]],
+        device=device,
+    )
+
+    checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "model_kind": "pretrained_resnet18_prototype",
+        "method": "pretrained_resnet18_prototype",
+        "backbone_name": "resnet18",
+        "embedding_dim": model.embedding_dim,
+        "use_pretrained": model.use_pretrained,
+        "strict_pretrained": model.strict_pretrained,
+        "pretrained_weights": model.pretrained_weights,
+        "use_projector": False,
+        "state_dict": {k: v.cpu() for k, v in model.state_dict().items()},
+        "base_classes": base_classes,
+        "novel_classes": [],
+        "prototypes": {k: v.cpu() for k, v in base_prototypes.items()},
+        "calibrated_threshold": 0.55,
+        "calibration_info": {"calibrated": False},
+        "manifest_path": str(manifest_path.resolve()),
+        "val_metrics": val_eval,
+    }
+    torch.save(payload, checkpoint_path)
+    return {
+        "checkpoint_path": str(checkpoint_path.resolve()),
+        "method": "pretrained_resnet18_prototype",
+        "backbone_name": "resnet18",
+        "embedding_dim": model.embedding_dim,
+        "use_pretrained": model.use_pretrained,
+        "use_projector": model.use_projector,
+        "pretrained_weights": model.pretrained_weights,
+        "base_classes": base_classes,
+        "val_metrics": val_eval,
+    }
+
+
 def load_meta_checkpoint(checkpoint_path: Path) -> tuple[MetaXRayEncoder, dict[str, Any], torch.device]:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     payload = torch.load(checkpoint_path, map_location=device, weights_only=False)
@@ -455,8 +587,12 @@ def load_meta_checkpoint(checkpoint_path: Path) -> tuple[MetaXRayEncoder, dict[s
         backbone_name=payload.get("backbone_name", "resnet18"),
         embedding_dim=payload.get("embedding_dim", EMBEDDING_DIM),
         use_pretrained=False,
+        use_projector=bool(payload.get("use_projector", True)),
+        strict_pretrained=False,
     ).to(device)
     model.load_state_dict(payload["state_dict"])
+    model.use_pretrained = bool(payload.get("use_pretrained", False))
+    model.pretrained_weights = payload.get("pretrained_weights")
     model.eval()
     return model, payload, device
 
@@ -722,6 +858,8 @@ def adapt_few_shot_model(
     adapted_payload = dict(payload)
 
     if method == "meta_finetune":
+        if not model.use_projector:
+            raise ValueError("meta_finetune requires an encoder with a projector.")
         model.train()
         for param in model.backbone.parameters():
             param.requires_grad = False
@@ -812,6 +950,16 @@ def adapt_few_shot_model(
         adapted_payload["model_kind"] = "conventional_finetuned"
         adapted_payload["head_state_dict"] = {k: v.cpu() for k, v in head.state_dict().items()}
         adapted_payload["head_classes"] = all_cls
+
+    elif method == "pretrained_resnet18_prototype":
+        if model.use_projector:
+            raise ValueError(
+                "pretrained_resnet18_prototype expects a projector-free pretrained ResNet18 checkpoint (use_projector=False)."
+            )
+        novel_proto = _compute_prototypes(model, {novel_class: support_records}, device, flip_aug=True)[novel_class].to(device)
+        prototypes[novel_class] = novel_proto
+        adapted_payload["model_kind"] = "pretrained_resnet18_prototype"
+        adapted_payload["method"] = "pretrained_resnet18_prototype"
 
     else:
         # Prototypical meta-adaptation (meta_prototype)

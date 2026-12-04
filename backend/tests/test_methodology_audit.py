@@ -19,13 +19,16 @@ from PIL import Image, ImageDraw
 from app.services.experiments import run_research_experiment
 from app.services.meta_xray import (
     ROI_CROP_MARGIN,
+    MetaXRayEncoder,
     _compute_fpr_at_tpr,
     _select_known_tpr_threshold,
     adapt_few_shot_model,
+    build_pretrained_prototype_baseline,
     calibrate_and_evaluate_open_set,
     calibrate_open_set_threshold,
     crop_box_xyxy,
     evaluate_open_set,
+    load_meta_checkpoint,
     train_conventional_classifier,
     train_episodic_meta_model,
 )
@@ -615,6 +618,194 @@ class KnownOnlyCalibrationAndFPR95Tests(unittest.TestCase):
             self.assertTrue(youden_res["uses_unknown_samples"])
             self.assertGreater(youden_res["val_unknown_count"], 0)
             self.assertIsNotNone(youden_res["fpr_at_95_tpr"])
+
+
+class PretrainedResNet18PrototypeBaselineTests(unittest.TestCase):
+    """Tests for Phase 3 projector bypass, strict ImageNet loading, and pretrained prototype baseline."""
+
+    @staticmethod
+    def _mock_resnet18_factory(call_log: list[object]):
+        import torchvision.models as tv_models
+
+        real_resnet18 = tv_models.resnet18
+
+        def _fake_resnet18(*, weights=None, **kwargs):
+            call_log.append(weights)
+            torch.manual_seed(1234)
+            return real_resnet18(weights=None)
+
+        return _fake_resnet18
+
+    def test_encoder_projector_bypass_512d_normalized_and_strict_pretrained_failure(self):
+        import torchvision.models as tv_models
+
+        calls: list[object] = []
+        with patch("app.services.meta_xray.models.resnet18", side_effect=self._mock_resnet18_factory(calls)):
+            pre_enc = MetaXRayEncoder(
+                backbone_name="resnet18",
+                use_pretrained=True,
+                use_projector=False,
+                strict_pretrained=True,
+            )
+            proto_enc = MetaXRayEncoder(
+                backbone_name="resnet18",
+                use_pretrained=True,
+                use_projector=True,
+                strict_pretrained=True,
+            )
+
+        self.assertEqual(calls, [tv_models.ResNet18_Weights.DEFAULT, tv_models.ResNet18_Weights.DEFAULT])
+        self.assertEqual(pre_enc.embedding_dim, 512)
+        self.assertFalse(pre_enc.use_projector)
+        self.assertTrue(isinstance(pre_enc.projector, torch.nn.Identity))
+        self.assertTrue(pre_enc.use_pretrained)
+        self.assertIsNotNone(pre_enc.pretrained_weights)
+
+        self.assertEqual(proto_enc.embedding_dim, 128)
+        self.assertTrue(proto_enc.use_projector)
+
+        pre_enc.eval()
+        proto_enc.eval()
+        x = torch.randn(3, 3, 128, 128)
+        with torch.no_grad():
+            emb_512 = pre_enc(x)
+            emb_128 = proto_enc(x)
+        self.assertEqual(emb_512.shape, (3, 512))
+        self.assertEqual(emb_128.shape, (3, 128))
+        self.assertTrue(torch.allclose(emb_512.norm(dim=-1), torch.ones(3), atol=1e-5))
+        self.assertTrue(torch.allclose(emb_128.norm(dim=-1), torch.ones(3), atol=1e-5))
+
+        def _failing_resnet18(*, weights=None, **kwargs):
+            if weights is not None:
+                raise RuntimeError("Simulated offline weight download failure")
+            raise AssertionError("strict_pretrained=True must not fall back to weights=None")
+
+        with patch("app.services.meta_xray.models.resnet18", side_effect=_failing_resnet18):
+            with self.assertRaisesRegex(RuntimeError, "strict_pretrained=True"):
+                MetaXRayEncoder(
+                    backbone_name="resnet18",
+                    use_pretrained=True,
+                    use_projector=False,
+                    strict_pretrained=True,
+                )
+
+    def test_pretrained_prototype_construction_1_5_10_shots_and_baseline_comparison(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ds_dir = root / "ds"
+            split_dir = root / "split"
+            _make_synthetic_dataset(ds_dir, include_test=True, val_include_unknown=True)
+
+            manifest = build_research_split(
+                dataset_root=ds_dir,
+                output_dir=split_dir,
+                base_classes=["0", "1", "3"],
+                novel_classes=["4"],
+                unknown_classes=["2"],
+                seed=42,
+            )
+            manifest_path = Path(manifest["manifest_path"])
+
+            calls: list[object] = []
+            with patch("app.services.meta_xray.models.resnet18", side_effect=self._mock_resnet18_factory(calls)):
+                pre_ckpt = root / "pretrained_base.pt"
+                built = build_pretrained_prototype_baseline(
+                    manifest_path=manifest_path,
+                    checkpoint_path=pre_ckpt,
+                    backbone_name="resnet18",
+                    use_pretrained=True,
+                    strict_pretrained=True,
+                    seed=42,
+                )
+                self.assertEqual(built["method"], "pretrained_resnet18_prototype")
+                self.assertEqual(built["embedding_dim"], 512)
+                self.assertTrue(built["use_pretrained"])
+                self.assertFalse(built["use_projector"])
+                self.assertEqual(len(calls), 1)
+
+            saved = torch.load(pre_ckpt, map_location="cpu", weights_only=False)
+            self.assertEqual(saved["model_kind"], "pretrained_resnet18_prototype")
+            self.assertEqual(set(saved["prototypes"].keys()), {"0", "1", "3"})
+            for vec in saved["prototypes"].values():
+                self.assertEqual(tuple(vec.shape), (512,))
+                self.assertAlmostEqual(float(vec.norm().item()), 1.0, places=5)
+
+            # Novel-class prototype insertion across 1/5/10 shots without modifying encoder weights
+            for shots in (1, 5, 10):
+                adapted_ckpt = root / f"pre_{shots}shot.pt"
+                fs_res = adapt_few_shot_model(
+                    base_checkpoint=pre_ckpt,
+                    manifest_path=manifest_path,
+                    novel_class="4",
+                    shots=shots,
+                    adapted_checkpoint_path=adapted_ckpt,
+                    method="pretrained_resnet18_prototype",
+                    seed=42,
+                )
+                self.assertEqual(fs_res["method"], "pretrained_resnet18_prototype")
+                self.assertEqual(fs_res["support_count"], min(shots, len(manifest["support_pools"][str(shots)]["4"])))
+                self.assertIsNotNone(fs_res["metrics"]["f1"])
+
+                model_loaded, adapted_payload, _ = load_meta_checkpoint(adapted_ckpt)
+                self.assertFalse(model_loaded.use_projector)
+                self.assertEqual(set(adapted_payload["prototypes"].keys()), {"0", "1", "3", "4"})
+                self.assertEqual(tuple(adapted_payload["prototypes"]["4"].shape), (512,))
+                for k, v in saved["state_dict"].items():
+                    self.assertTrue(torch.equal(v, adapted_payload["state_dict"][k]))
+
+            # Full Baseline comparison experiment including pretrained_resnet18_prototype
+            meta_ckpt = root / "meta.pt"
+            train_episodic_meta_model(
+                manifest_path=manifest_path,
+                checkpoint_path=meta_ckpt,
+                backbone_name="lightconv",
+                episodes=6,
+                k_shot=2,
+                q_query=2,
+                use_pretrained=False,
+                seed=42,
+            )
+
+            comp_calls: list[object] = []
+            repo_root = Path(__file__).resolve().parents[2]
+            phase3_split_name = f"phase3_comp_{root.name}"
+            try:
+                with patch("app.services.meta_xray.models.resnet18", side_effect=self._mock_resnet18_factory(comp_calls)):
+                    comp_res = run_research_experiment(
+                        experiment_id=99,
+                        experiment_type="Baseline comparison",
+                        dataset_path=ds_dir,
+                        model_name=None,
+                        configuration={
+                            "split_name": phase3_split_name,
+                            "backbone": "lightconv",
+                            "episodes": 6,
+                            "conv_epochs": 2,
+                            "shots": 5,
+                            "use_pretrained": False,
+                            "include_pretrained_baseline": True,
+                            "strict_pretrained": True,
+                            "meta_checkpoint": str(meta_ckpt),
+                        },
+                    )
+            finally:
+                import shutil
+                shutil.rmtree(repo_root / "runs" / "splits" / phase3_split_name, ignore_errors=True)
+                shutil.rmtree(repo_root / "runs" / "meta_xray" / phase3_split_name, ignore_errors=True)
+
+            self.assertEqual(len(comp_res["baselines"]), 5)
+            methods = [b.get("method") for b in comp_res["baselines"]]
+            self.assertIn("pretrained_resnet18_prototype", methods)
+            pre_entry = next(b for b in comp_res["baselines"] if b.get("method") == "pretrained_resnet18_prototype")
+            self.assertEqual(pre_entry["calibration_method"], "known_tpr_95")
+            self.assertIsNotNone(pre_entry["auroc"])
+            self.assertIsNotNone(pre_entry["fpr_at_95_tpr"])
+            self.assertIsNotNone(pre_entry["oscr"])
+            self.assertTrue(comp_res["comparison_protocol"]["pretrained_baseline_included"])
+            self.assertEqual(comp_res["comparison_protocol"]["pretrained_method"], "pretrained_resnet18_prototype")
+            for row in comp_res["shot_comparison"]:
+                self.assertIn("pretrained_resnet18_f1", row)
+                self.assertIn("pretrained_resnet18_novel_acc", row)
 
 
 if __name__ == "__main__":

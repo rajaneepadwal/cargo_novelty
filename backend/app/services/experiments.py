@@ -10,6 +10,7 @@ from ultralytics import YOLO
 
 from .meta_xray import (
     adapt_few_shot_model,
+    build_pretrained_prototype_baseline,
     calibrate_open_set_threshold,
     evaluate_open_set,
     evaluate_prototype_classifier,
@@ -96,6 +97,7 @@ def _ensure_meta_checkpoint(
         q_query=int(config.get("episode_q_query", 4)),
         learning_rate=float(config.get("learning_rate", 5e-4)),
         use_pretrained=bool(config.get("use_pretrained", True)),
+        strict_pretrained=bool(config.get("strict_pretrained", True)),
         seed=int(config.get("seed", 42)),
         max_per_class=int(config.get("max_per_class", 250)),
     )
@@ -118,6 +120,31 @@ def _ensure_conventional_checkpoint(
         epochs=int(config.get("conv_epochs", 6)),
         learning_rate=float(config.get("learning_rate", 5e-4)),
         use_pretrained=bool(config.get("use_pretrained", True)),
+        strict_pretrained=bool(config.get("strict_pretrained", True)),
+        seed=int(config.get("seed", 42)),
+        max_per_class=int(config.get("max_per_class", 250)),
+    )
+    return ckpt_path
+
+
+def _ensure_pretrained_prototype_checkpoint(
+    manifest_path: Path,
+    split_name: str,
+    config: dict[str, Any],
+) -> Path:
+    explicit = config.get("pretrained_prototype_checkpoint")
+    if explicit and Path(explicit).is_file():
+        return Path(explicit)
+    ckpt_dir = _project_root() / "runs" / "meta_xray" / split_name
+    ckpt_path = ckpt_dir / "pretrained_resnet18_prototype.pt"
+    if ckpt_path.is_file() and not config.get("retrain"):
+        return ckpt_path
+    build_pretrained_prototype_baseline(
+        manifest_path=manifest_path,
+        checkpoint_path=ckpt_path,
+        backbone_name="resnet18",
+        use_pretrained=bool(config.get("pretrained_use_imagenet", True)),
+        strict_pretrained=bool(config.get("strict_pretrained", True)),
         seed=int(config.get("seed", 42)),
         max_per_class=int(config.get("max_per_class", 250)),
     )
@@ -241,12 +268,17 @@ def run_research_experiment(
         }
         shots_to_run = configuration.get("shots_list") or shot_map[experiment_type]
         method = str(configuration.get("adaptation_method", "meta_prototype"))
+        base_ckpt = (
+            _ensure_pretrained_prototype_checkpoint(manifest_path, split_name, configuration)
+            if method == "pretrained_resnet18_prototype"
+            else meta_ckpt
+        )
         progression: list[dict[str, Any]] = []
         last_res: dict[str, Any] = {}
         for k in shots_to_run:
             adapted_path = ckpt_dir / f"adapted_{novel_class}_{k}shot_{method}.pt"
             res = adapt_few_shot_model(
-                base_checkpoint=meta_ckpt,
+                base_checkpoint=base_ckpt,
                 manifest_path=manifest_path,
                 novel_class=novel_class,
                 shots=int(k),
@@ -508,7 +540,49 @@ def run_research_experiment(
             max_per_class=max_query,
         )
 
-        # 1/5/10-shot progression using identical support_pools[k] and test queries for both methods
+        # 5. Frozen ImageNet-pretrained ResNet18 prototype baseline (same support pools & open-set protocol)
+        include_pretrained_cfg = configuration.get("include_pretrained_baseline")
+        run_pretrained = (
+            bool(include_pretrained_cfg)
+            if include_pretrained_cfg is not None
+            else bool(
+                configuration.get("use_pretrained", True)
+                or configuration.get("pretrained_prototype_checkpoint")
+            )
+        )
+        pre_ckpt: Path | None = None
+        pre_ft: dict[str, Any] | None = None
+        pre_os: dict[str, Any] | None = None
+        pre_cal: dict[str, Any] | None = None
+        if run_pretrained:
+            pre_ckpt = _ensure_pretrained_prototype_checkpoint(manifest_path, split_name, configuration)
+            pre_ft_path = ckpt_dir / f"pretrained_{novel_class}_{shots}shot_prototype.pt"
+            pre_ft = adapt_few_shot_model(
+                base_checkpoint=pre_ckpt,
+                manifest_path=manifest_path,
+                novel_class=novel_class,
+                shots=shots,
+                adapted_checkpoint_path=pre_ft_path,
+                method="pretrained_resnet18_prototype",
+                seed=seed,
+                max_query_per_class=max_query,
+            )
+            pre_cal = calibrate_open_set_threshold(
+                checkpoint_path=pre_ft_path,
+                manifest_path=manifest_path,
+                threshold=None,
+                max_per_class=max_query,
+                save_calibration=True,
+                calibration_method=cal_method,
+            )
+            pre_os = evaluate_open_set(
+                checkpoint_path=pre_ft_path,
+                manifest_path=manifest_path,
+                threshold=pre_cal["threshold"],
+                max_per_class=max_query,
+            )
+
+        # 1/5/10-shot progression using identical support_pools[k] and test queries for all methods
         shot_comparison: list[dict[str, Any]] = []
         for k in (1, 5, 10):
             c_res = adapt_few_shot_model(
@@ -531,17 +605,32 @@ def run_research_experiment(
                 seed=seed,
                 max_query_per_class=max_query,
             )
-            shot_comparison.append({
+            shot_row = {
                 "shots": k,
                 "conventional_f1": c_res["metrics"]["f1"],
                 "conventional_novel_acc": c_res["metrics"]["novel_accuracy"],
                 "meta_xray_f1": m_res["metrics"]["f1"],
                 "meta_xray_novel_acc": m_res["metrics"]["novel_accuracy"],
-            })
+            }
+            if run_pretrained and pre_ckpt is not None:
+                p_res = adapt_few_shot_model(
+                    base_checkpoint=pre_ckpt,
+                    manifest_path=manifest_path,
+                    novel_class=novel_class,
+                    shots=k,
+                    adapted_checkpoint_path=ckpt_dir / f"pretrained_{novel_class}_{k}shot_prototype.pt",
+                    method="pretrained_resnet18_prototype",
+                    seed=seed,
+                    max_query_per_class=max_query,
+                )
+                shot_row["pretrained_resnet18_f1"] = p_res["metrics"]["f1"]
+                shot_row["pretrained_resnet18_novel_acc"] = p_res["metrics"]["novel_accuracy"]
+            shot_comparison.append(shot_row)
 
         baselines = [
             {
                 "name": "Conventional Base Classifier (Closed-Set)",
+                "method": "conventional_base",
                 "precision": conv_base_eval["precision"],
                 "recall": conv_base_eval["recall"],
                 "f1": conv_base_eval["f1"],
@@ -554,6 +643,7 @@ def run_research_experiment(
             },
             {
                 "name": f"Conventional Fine-Tuning ({shots}-shot, Closed-Set)",
+                "method": "conventional_finetune",
                 "precision": conv_ft_os["precision"],
                 "recall": conv_ft_os["recall"],
                 "f1": conv_ft_os["f1"],
@@ -566,6 +656,7 @@ def run_research_experiment(
             },
             {
                 "name": f"Meta-Learning Adaptation ({shots}-shot, Closed-Set)",
+                "method": "meta_prototype_closed_set",
                 "precision": meta_closed_os["precision"],
                 "recall": meta_closed_os["recall"],
                 "f1": meta_closed_os["f1"],
@@ -578,6 +669,8 @@ def run_research_experiment(
             },
             {
                 "name": f"Meta-XRay Proposed ({shots}-shot + Open-Set)",
+                "method": "meta_prototype_open_set",
+                "threshold": cal["threshold"],
                 "precision": meta_open_os["precision"],
                 "recall": meta_open_os["recall"],
                 "f1": meta_open_os["f1"],
@@ -589,6 +682,22 @@ def run_research_experiment(
                 "false_positive_rate": meta_open_os["false_positive_rate"],
             },
         ]
+        if run_pretrained and pre_ft is not None and pre_os is not None and pre_cal is not None:
+            baselines.append({
+                "name": f"Pretrained ResNet18 Prototype ({shots}-shot + Open-Set)",
+                "method": "pretrained_resnet18_prototype",
+                "threshold": pre_cal["threshold"],
+                "calibration_method": pre_cal["calibration_method"],
+                "precision": pre_os["precision"],
+                "recall": pre_os["recall"],
+                "f1": pre_os["f1"],
+                "novel_accuracy": pre_ft["metrics"]["novel_accuracy"],
+                "auroc": pre_os["auroc"],
+                "fpr_at_95_tpr": pre_os["fpr_at_95_tpr"],
+                "oscr": pre_os["oscr"],
+                "unknown_detection_rate": pre_os["unknown_detection_rate"],
+                "false_positive_rate": pre_os["false_positive_rate"],
+            })
 
         return {
             "experiment_type": experiment_type,
@@ -603,6 +712,8 @@ def run_research_experiment(
             "comparison_protocol": {
                 "conventional_scoring": "linear_head_logits_softmax_msp",
                 "meta_learning_scoring": "l2_prototype_cosine_similarity",
+                "pretrained_baseline_included": bool(run_pretrained),
+                "pretrained_method": "pretrained_resnet18_prototype" if run_pretrained else None,
                 "support_pool_shared": True,
                 "query_split": "test",
                 "calibration_split": "val",
