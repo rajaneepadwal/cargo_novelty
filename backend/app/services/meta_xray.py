@@ -784,6 +784,92 @@ def evaluate_prototype_classifier(
     return _compute_classification_metrics(y_true, y_pred, list(prototypes.keys()))
 
 
+def compute_base_accuracy_on_records(
+    checkpoint_path: Path,
+    records: list[dict[str, Any]],
+    domain_name: str = "source_clean",
+) -> float | None:
+    """Evaluate closed-set classification accuracy of a checkpoint on a fixed list of RoI records."""
+    if not records:
+        return None
+    model, payload, device = load_meta_checkpoint(checkpoint_path)
+    scored, _ = _score_records_for_checkpoint(
+        model=model,
+        payload=payload,
+        records=records,
+        device=device,
+        domain_name=domain_name,
+    )
+    if not scored:
+        return None
+    correct = sum(1 for s in scored if s["pred_closed"] == s["true_label"])
+    return round(correct / len(scored), 4)
+
+
+def describe_method_training_config(method: str, config: dict[str, Any]) -> dict[str, Any]:
+    """Return an explicit, honest summary of training/adaptation hyperparameters for a method."""
+    backbone = str(config.get("backbone", "resnet18"))
+    lr = float(config.get("learning_rate", 5e-4))
+    max_per_class = int(config.get("max_per_class", 250))
+    if method == "pretrained_resnet18_prototype":
+        return {
+            "method": method,
+            "backbone": "resnet18",
+            "use_pretrained": bool(config.get("pretrained_use_imagenet", True)),
+            "use_projector": False,
+            "embedding_dim": 512,
+            "base_training": "none (frozen ImageNet-pretrained backbone; mean L2 prototypes)",
+            "optimizer": "none",
+            "learning_rate": None,
+            "trainable_parameters_base": 0,
+            "trainable_parameters_adaptation": 0,
+            "adaptation_steps": 0,
+            "max_per_class": max_per_class,
+            "open_set_scoring": "l2_prototype_cosine_similarity_margin",
+            "budgets_identical_across_methods": False,
+        }
+    if method == "meta_prototype":
+        return {
+            "method": method,
+            "backbone": backbone,
+            "use_pretrained": bool(config.get("use_pretrained", True)),
+            "use_projector": True,
+            "embedding_dim": EMBEDDING_DIM,
+            "base_training": f"episodic_protonet ({int(config.get('episodes', 80))} episodes, "
+                             f"{int(config.get('episode_k_shot', 5))}-shot, {int(config.get('episode_q_query', 4))}-query)",
+            "optimizer": "AdamW",
+            "learning_rate": lr,
+            "weight_decay": 1e-4,
+            "trainable_parameters_base": "backbone_layer3_layer4_and_projector_plus_logit_scale" if backbone == "resnet18" else "all_backbone_and_projector_plus_logit_scale",
+            "trainable_parameters_adaptation": 0,
+            "adaptation_steps": 0,
+            "max_per_class": max_per_class,
+            "open_set_scoring": "l2_prototype_cosine_similarity_margin",
+            "budgets_identical_across_methods": False,
+        }
+    if method == "conventional_finetune":
+        return {
+            "method": method,
+            "backbone": backbone,
+            "use_pretrained": bool(config.get("use_pretrained", True)),
+            "use_projector": True,
+            "embedding_dim": EMBEDDING_DIM,
+            "base_training": f"cross_entropy_linear_head ({int(config.get('conv_epochs', 6))} epochs, batch_size=32)",
+            "optimizer": "AdamW",
+            "learning_rate": lr,
+            "adaptation_optimizer": "AdamW",
+            "adaptation_learning_rate": 5e-3,
+            "weight_decay": 1e-4,
+            "trainable_parameters_base": "backbone_layer3_layer4_projector_and_linear_head" if backbone == "resnet18" else "all_backbone_projector_and_linear_head",
+            "trainable_parameters_adaptation": "linear_classifier_head_only (frozen_encoder)",
+            "adaptation_steps": 25,
+            "max_per_class": max_per_class,
+            "open_set_scoring": "linear_head_logits_softmax_msp",
+            "budgets_identical_across_methods": False,
+        }
+    raise ValueError(f"Unknown comparison method: {method}")
+
+
 def adapt_few_shot_model(
     base_checkpoint: Path,
     manifest_path: Path | None,
@@ -795,6 +881,8 @@ def adapt_few_shot_model(
     seed: int = 42,
     domain_name: str = "source_clean",
     max_query_per_class: int = 120,
+    explicit_support_by_class: dict[str, list[dict[str, Any]]] | None = None,
+    explicit_query_records: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """
     Adapt a trained base checkpoint to a novel prohibited-object class using K=1/5/10 shots
@@ -821,7 +909,9 @@ def adapt_few_shot_model(
         )
 
     support_records: list[dict[str, Any]] = []
-    if support_image_paths:
+    if explicit_support_by_class is not None:
+        support_records = list(explicit_support_by_class.get(novel_class, []))
+    elif support_image_paths:
         for img_path in support_image_paths[:shots]:
             support_records.append({
                 "image_path": str(img_path),
@@ -847,13 +937,30 @@ def adapt_few_shot_model(
     if not support_records:
         raise ValueError(f"No support images found for novel class '{novel_class}'.")
 
-    # Gather identical K-shot base support records when manifest is available
+    # Gather identical K-shot base support records when manifest or explicit support is available
     base_support_map: dict[str, list[dict[str, Any]]] = {}
-    if manifest is not None:
+    if explicit_support_by_class is not None:
+        for bc in base_classes:
+            if explicit_support_by_class.get(bc):
+                base_support_map[bc] = list(explicit_support_by_class[bc])
+    elif manifest is not None:
         for bc in base_classes:
             bc_idx = manifest.get("support_pools", {}).get(str(shots), {}).get(bc, [])
             if bc_idx:
                 base_support_map[bc] = [manifest["rois"]["train"][i] for i in bc_idx]
+
+    # Guard against any source-image leakage between support and query records
+    if explicit_query_records:
+        query_paths = {str(Path(r["image_path"]).resolve()) for r in explicit_query_records}
+        query_hashes = {r.get("image_sha256") for r in explicit_query_records if r.get("image_sha256")}
+        all_sup = list(support_records) + [r for lst in base_support_map.values() for r in lst]
+        for s_rec in all_sup:
+            s_path = str(Path(s_rec["image_path"]).resolve())
+            s_hash = s_rec.get("image_sha256")
+            if s_path in query_paths or (s_hash and s_hash in query_hashes):
+                raise ValueError(
+                    f"Support/query source-image overlap detected for {s_rec['image_path']}."
+                )
 
     adapted_payload = dict(payload)
 
@@ -909,8 +1016,9 @@ def adapt_few_shot_model(
     elif method == "conventional_finetune":
         # Conventional fine-tuning preserves and extends the trained linear classifier head
         # rather than discarding base weights, then fine-tunes on the exact K-shot support set.
+        torch.manual_seed(seed)
         all_cls = list(dict.fromkeys(base_classes + [novel_class]))
-        head = nn.Linear(EMBEDDING_DIM, len(all_cls)).to(device)
+        head = nn.Linear(model.embedding_dim, len(all_cls)).to(device)
         prev_head = payload.get("head_state_dict")
         prev_head_classes = list(payload.get("head_classes", base_classes))
         if prev_head and "weight" in prev_head and "bias" in prev_head:
@@ -988,16 +1096,21 @@ def adapt_few_shot_model(
         "status": "Adapted checkpoint saved; no query manifest available for evaluation",
     }
 
-    if manifest is not None:
+    if explicit_query_records is not None or manifest is not None:
         eval_split = "test"
         known_eval_classes = set(adapted_payload.get("head_classes") or prototypes.keys())
-        by_cls: dict[str, list[dict[str, Any]]] = {}
-        for rec in manifest["rois"].get(eval_split, []):
-            if rec["class_name"] in known_eval_classes:
-                by_cls.setdefault(rec["class_name"], []).append(rec)
-        query_records = [
-            rec for _, recs in sorted(by_cls.items()) for rec in recs[:max_query_per_class]
-        ]
+        if explicit_query_records is not None:
+            query_records = [
+                rec for rec in explicit_query_records if rec["class_name"] in known_eval_classes
+            ]
+        else:
+            by_cls: dict[str, list[dict[str, Any]]] = {}
+            for rec in manifest["rois"].get(eval_split, []):
+                if rec["class_name"] in known_eval_classes:
+                    by_cls.setdefault(rec["class_name"], []).append(rec)
+            query_records = [
+                rec for _, recs in sorted(by_cls.items()) for rec in recs[:max_query_per_class]
+            ]
         if query_records:
             scored, eval_labels = _score_records_for_checkpoint(
                 model=model,
@@ -1324,6 +1437,8 @@ def evaluate_open_set(
     threshold: float | None = None,
     domain_name: str = "source_clean",
     max_per_class: int = 120,
+    explicit_known_records: list[dict[str, Any]] | None = None,
+    explicit_unknown_records: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """
     Evaluate a checkpoint strictly on the held-out 'test' split using either an explicit
@@ -1349,10 +1464,14 @@ def evaluate_open_set(
         calibration_mode = "explicit_threshold"
         calibration_method_used = "explicit_threshold"
 
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    test_known, test_unknown = _gather_split_known_unknown(
-        manifest, split_key="test", known_classes=known_classes, max_per_class=max_per_class
-    )
+    if explicit_known_records is not None and explicit_unknown_records is not None:
+        test_known = [r for r in explicit_known_records if r["class_name"] in known_classes]
+        test_unknown = list(explicit_unknown_records)
+    else:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        test_known, test_unknown = _gather_split_known_unknown(
+            manifest, split_key="test", known_classes=known_classes, max_per_class=max_per_class
+        )
     if not test_known or not test_unknown:
         raise ValueError(
             "Open-set evaluation requires both known and unknown samples in the 'test' split."

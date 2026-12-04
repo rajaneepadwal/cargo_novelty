@@ -167,6 +167,194 @@ def recommend_class_roles(classes: list[str]) -> dict[str, list[str]]:
     }
 
 
+def generate_class_role_assignments(classes: list[str]) -> list[dict[str, Any]]:
+    """
+    Generate all ordered disjoint (base, novel, unknown) role assignments where one
+    class is designated novel, one class is designated unknown, and the remaining classes
+    form the base set (5 * 4 = 20 deterministic assignments for 5 classes).
+    """
+    if len(classes) < 3:
+        raise ValueError("At least 3 classes are required to generate base/novel/unknown role assignments.")
+    if len(set(classes)) != len(classes):
+        raise ValueError(f"Class list contains duplicate names: {classes}")
+
+    assignments: list[dict[str, Any]] = []
+    idx = 0
+    for novel_cls in classes:
+        for unknown_cls in classes:
+            if unknown_cls == novel_cls:
+                continue
+            idx += 1
+            base_classes = [c for c in classes if c not in {novel_cls, unknown_cls}]
+            assignments.append({
+                "assignment_id": f"r{idx:02d}_n{novel_cls}_u{unknown_cls}",
+                "index": idx,
+                "base_classes": base_classes,
+                "novel_classes": [novel_cls],
+                "unknown_classes": [unknown_cls],
+                "novel_class": novel_cls,
+                "unknown_class": unknown_cls,
+            })
+    return assignments
+
+
+def build_fixed_query_set(
+    manifest: dict[str, Any],
+    max_per_class: int = 120,
+) -> dict[str, Any]:
+    """
+    Build a deterministic, fixed test query set (known base+novel RoIs and unknown RoIs)
+    reused identically across all comparison methods and support-set draws.
+    """
+    known_classes = list(manifest.get("base_classes", [])) + list(manifest.get("novel_classes", []))
+    unknown_classes = set(manifest.get("unknown_classes", []))
+
+    k_by_cls: dict[str, list[dict[str, Any]]] = {}
+    u_recs: list[dict[str, Any]] = []
+    for rec in manifest.get("rois", {}).get("test", []):
+        if rec["class_name"] in known_classes:
+            k_by_cls.setdefault(rec["class_name"], []).append(rec)
+        elif rec["class_name"] in unknown_classes or rec["role"] == "unknown":
+            u_recs.append(rec)
+
+    known_records = [r for _, recs in sorted(k_by_cls.items()) for r in recs[:max_per_class]]
+    base_records = [r for r in known_records if r.get("role") == "base"]
+    unknown_records = u_recs[: max_per_class * max(1, len(unknown_classes))]
+
+    fingerprint_payload = [
+        {
+            "split": r.get("split"),
+            "role": r.get("role"),
+            "class_name": r.get("class_name"),
+            "image_sha256": r.get("image_sha256"),
+            "box_index": r.get("box_index"),
+            "bbox_xywhn": r.get("bbox_xywhn"),
+        }
+        for r in known_records + unknown_records
+    ]
+    q_hash = hashlib.sha256(
+        json.dumps(fingerprint_payload, sort_keys=True).encode("utf-8")
+    ).hexdigest()[:12]
+
+    all_eval_records = known_records + unknown_records + list(manifest.get("rois", {}).get("val", []))
+    excluded_paths = sorted({str(Path(r["image_path"]).resolve()) for r in all_eval_records})
+    excluded_hashes = sorted(
+        {r["image_sha256"] for r in all_eval_records if r.get("image_sha256")}
+        | set(manifest.get("eval_image_hashes", []))
+    )
+
+    return {
+        "query_set_id": f"q_{q_hash}",
+        "known_records": known_records,
+        "base_records": base_records,
+        "unknown_records": unknown_records,
+        "excluded_source_paths": excluded_paths,
+        "excluded_source_hashes": excluded_hashes,
+    }
+
+
+def sample_few_shot_support_draw(
+    manifest: dict[str, Any],
+    shots: int,
+    support_seed: int,
+    excluded_source_paths: set[str] | list[str] | None = None,
+    excluded_source_hashes: set[str] | list[str] | None = None,
+    require_exact_shots: bool = False,
+) -> dict[str, Any]:
+    """
+    Deterministically sample a K-shot support draw strictly from training RoIs while
+    preventing any source image path or SHA-256 overlap with query/validation images.
+    """
+    if shots < 1:
+        raise ValueError(f"shots must be >= 1; got {shots}.")
+
+    base_classes = list(manifest.get("base_classes", []))
+    novel_classes = list(manifest.get("novel_classes", []))
+    unknown_classes = set(manifest.get("unknown_classes", []))
+    target_classes = base_classes + novel_classes
+
+    blocked_paths = {str(Path(p).resolve()) for p in (excluded_source_paths or [])}
+    blocked_hashes = set(excluded_source_hashes or []) | set(manifest.get("eval_image_hashes", []))
+    for eval_split in ("val", "test"):
+        for r in manifest.get("rois", {}).get(eval_split, []):
+            blocked_paths.add(str(Path(r["image_path"]).resolve()))
+            if r.get("image_sha256"):
+                blocked_hashes.add(r["image_sha256"])
+
+    train_rois = manifest.get("rois", {}).get("train", [])
+    eligible_by_class: dict[str, list[tuple[int, dict[str, Any]]]] = {c: [] for c in target_classes}
+    for idx, rec in enumerate(train_rois):
+        cname = rec.get("class_name")
+        if cname not in eligible_by_class:
+            continue
+        if rec.get("split") != "train" or rec.get("role") not in {"base", "novel"} or cname in unknown_classes:
+            continue
+        res_path = str(Path(rec["image_path"]).resolve())
+        sha = rec.get("image_sha256")
+        if res_path in blocked_paths or (sha and sha in blocked_hashes):
+            continue
+        eligible_by_class[cname].append((idx, rec))
+
+    rng = random.Random(support_seed)
+    support_by_class: dict[str, list[dict[str, Any]]] = {}
+    support_indices_by_class: dict[str, list[int]] = {}
+    support_image_ids: list[dict[str, Any]] = []
+
+    for cname in target_classes:
+        candidates = list(eligible_by_class[cname])
+        if not candidates:
+            raise ValueError(f"No eligible non-query training RoIs available for class '{cname}'.")
+        rng.shuffle(candidates)
+
+        # Prefer distinct source images before reusing multiple RoIs from the same image
+        chosen: list[tuple[int, dict[str, Any]]] = []
+        overflow: list[tuple[int, dict[str, Any]]] = []
+        seen_hashes: set[str] = set()
+        seen_paths: set[str] = set()
+        for idx, rec in candidates:
+            res_path = str(Path(rec["image_path"]).resolve())
+            sha = rec.get("image_sha256") or ""
+            if res_path not in seen_paths and (not sha or sha not in seen_hashes):
+                chosen.append((idx, rec))
+                seen_paths.add(res_path)
+                if sha:
+                    seen_hashes.add(sha)
+            else:
+                overflow.append((idx, rec))
+            if len(chosen) == shots:
+                break
+        if len(chosen) < shots:
+            for item in overflow:
+                chosen.append(item)
+                if len(chosen) == shots:
+                    break
+
+        if require_exact_shots and len(chosen) < shots:
+            raise ValueError(
+                f"Class '{cname}' only has {len(chosen)} eligible training support RoIs for {shots}-shot draw."
+            )
+
+        support_indices_by_class[cname] = [idx for idx, _ in chosen]
+        support_by_class[cname] = [rec for _, rec in chosen]
+        for _, rec in chosen:
+            support_image_ids.append({
+                "class_name": cname,
+                "role": rec.get("role"),
+                "filename": Path(rec["image_path"]).name,
+                "image_path": rec["image_path"],
+                "image_sha256": rec.get("image_sha256"),
+                "box_index": rec.get("box_index"),
+            })
+
+    return {
+        "shots": shots,
+        "support_seed": support_seed,
+        "support_by_class": support_by_class,
+        "support_indices_by_class": support_indices_by_class,
+        "support_image_ids": support_image_ids,
+    }
+
+
 def _validate_roles(
     classes: list[str],
     base_classes: list[str],
