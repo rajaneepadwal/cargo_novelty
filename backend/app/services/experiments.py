@@ -18,12 +18,15 @@ from .meta_xray import (
     describe_method_training_config,
     evaluate_open_set,
     evaluate_prototype_classifier,
+    get_execution_environment_info,
     load_meta_checkpoint,
+    resolve_training_device,
     train_conventional_classifier,
     train_episodic_meta_model,
 )
 from .splits import (
     DEFAULT_DOMAIN_VARIANTS,
+    atomic_write_text,
     build_fixed_query_set,
     build_research_split,
     generate_class_role_assignments,
@@ -66,6 +69,20 @@ def _project_root() -> Path:
     return Path(__file__).resolve().parents[3]
 
 
+def _is_valid_base_checkpoint(ckpt_path: Path, expected_base_classes: list[str] | None = None) -> bool:
+    if not ckpt_path.is_file():
+        return False
+    try:
+        payload = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    except Exception:
+        return False
+    if not isinstance(payload, dict) or "state_dict" not in payload or "prototypes" not in payload:
+        return False
+    if expected_base_classes is not None and list(payload.get("base_classes", [])) != list(expected_base_classes):
+        return False
+    return True
+
+
 def _ensure_split(
     dataset_root: Path,
     split_name: str,
@@ -89,17 +106,20 @@ def _ensure_split(
     expected_excl_str = str(expected_excl) if expected_excl else None
 
     if manifest_path.is_file() and not config.get("rebuild_split"):
-        existing = json.loads(manifest_path.read_text(encoding="utf-8"))
-        if (
-            Path(existing["dataset_root"]).resolve() == dataset_root.resolve()
-            and existing["base_classes"] == base_classes
-            and existing["novel_classes"] == novel_classes
-            and existing["unknown_classes"] == unknown_classes
-            and existing.get("exclusion_manifest") == expected_excl_str
-            and not exclude_train_filenames
-        ):
-            existing["manifest_path"] = str(manifest_path.resolve())
-            return existing
+        try:
+            existing = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if (
+                Path(existing["dataset_root"]).resolve() == dataset_root.resolve()
+                and existing["base_classes"] == base_classes
+                and existing["novel_classes"] == novel_classes
+                and existing["unknown_classes"] == unknown_classes
+                and existing.get("exclusion_manifest") == expected_excl_str
+                and not exclude_train_filenames
+            ):
+                existing["manifest_path"] = str(manifest_path.resolve())
+                return existing
+        except (OSError, json.JSONDecodeError, KeyError, TypeError):
+            pass
 
     return build_research_split(
         dataset_root=dataset_root,
@@ -125,7 +145,8 @@ def _ensure_meta_checkpoint(
     base_runs = Path(runs_root) if runs_root is not None else (_project_root() / "runs")
     ckpt_dir = base_runs / "meta_xray" / split_name
     ckpt_path = ckpt_dir / "meta_episodic.pt"
-    if ckpt_path.is_file() and not config.get("retrain"):
+    expected_base = config.get("base_classes")
+    if not config.get("retrain") and _is_valid_base_checkpoint(ckpt_path, expected_base):
         return ckpt_path
     train_episodic_meta_model(
         manifest_path=manifest_path,
@@ -152,7 +173,8 @@ def _ensure_conventional_checkpoint(
     base_runs = Path(runs_root) if runs_root is not None else (_project_root() / "runs")
     ckpt_dir = base_runs / "meta_xray" / split_name
     ckpt_path = ckpt_dir / "conventional_base.pt"
-    if ckpt_path.is_file() and not config.get("retrain"):
+    expected_base = config.get("base_classes")
+    if not config.get("retrain") and _is_valid_base_checkpoint(ckpt_path, expected_base):
         return ckpt_path
     train_conventional_classifier(
         manifest_path=manifest_path,
@@ -180,7 +202,8 @@ def _ensure_pretrained_prototype_checkpoint(
     base_runs = Path(runs_root) if runs_root is not None else (_project_root() / "runs")
     ckpt_dir = base_runs / "meta_xray" / split_name
     ckpt_path = ckpt_dir / "pretrained_resnet18_prototype.pt"
-    if ckpt_path.is_file() and not config.get("retrain"):
+    expected_base = config.get("base_classes")
+    if not config.get("retrain") and _is_valid_base_checkpoint(ckpt_path, expected_base):
         return ckpt_path
     build_pretrained_prototype_baseline(
         manifest_path=manifest_path,
@@ -253,7 +276,125 @@ def _extract_numeric_metric(entry: dict[str, Any], key: str) -> float | None:
     if val is None:
         return None
     fval = float(val)
-    return fval if math.isfinite(fval) else None
+    if not math.isfinite(fval):
+        raise ValueError(f"Non-finite metric value for '{key}': {val!r}.")
+    return fval
+
+
+def _safe_mean_or_none(values: list[float | None]) -> float | None:
+    present = [float(v) for v in values if v is not None]
+    if not present:
+        return None
+    for v in present:
+        if not math.isfinite(v):
+            raise ValueError(f"Non-finite value encountered during mean aggregation: {v!r}.")
+    return round(sum(present) / len(present), 4)
+
+
+def _run_key(role_assignment_id: str, method: str, shots: int, support_seed: int) -> tuple[str, str, int, int]:
+    return (str(role_assignment_id), str(method), int(shots), int(support_seed))
+
+
+def _is_valid_completed_result(
+    entry: Any,
+    expected_query_set_id: str | None = None,
+) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    if entry.get("completed", True) is not True:
+        return False
+    required_top = (
+        "role_assignment_id",
+        "method",
+        "shots",
+        "support_seed",
+        "query_set_id",
+        "calibration_method",
+        "threshold",
+        "metrics",
+        "adapted_checkpoint",
+    )
+    if any(k not in entry or entry[k] is None for k in required_top):
+        return False
+    if expected_query_set_id is not None and entry["query_set_id"] != expected_query_set_id:
+        return False
+    try:
+        thr = float(entry["threshold"])
+        int(entry["shots"])
+        int(entry["support_seed"])
+    except (TypeError, ValueError):
+        return False
+    if not math.isfinite(thr):
+        return False
+    if not Path(str(entry["adapted_checkpoint"])).is_file():
+        return False
+    metrics = entry.get("metrics")
+    if not isinstance(metrics, dict):
+        return False
+    required_metric_keys = (
+        "pre_adaptation_base_accuracy",
+        "post_adaptation_base_accuracy",
+        "retention_drop",
+        "novel_accuracy",
+        "auroc",
+        "fpr_at_95_tpr",
+        "oscr",
+        "unknown_detection_rate",
+        "unknown_false_accept_rate",
+    )
+    for m_k in required_metric_keys:
+        if m_k not in metrics:
+            return False
+    for m_v in metrics.values():
+        if isinstance(m_v, (int, float)) and not isinstance(m_v, bool):
+            if not math.isfinite(float(m_v)):
+                return False
+    return True
+
+
+def _load_checkpoint_runs(checkpoint_state_path: Path) -> dict[tuple[str, str, int, int], dict[str, Any]]:
+    """
+    Load previously completed runs from an atomic checkpoint file, ignoring any
+    partially written or invalid entries and deduplicating by (assignment, method, shots, seed).
+    """
+    if not checkpoint_state_path.is_file():
+        return {}
+    try:
+        payload = json.loads(checkpoint_state_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    raw_runs = payload.get("individual_results", [])
+    if not isinstance(raw_runs, list):
+        return {}
+    recovered: dict[tuple[str, str, int, int], dict[str, Any]] = {}
+    for entry in raw_runs:
+        if not _is_valid_completed_result(entry):
+            continue
+        key = _run_key(
+            entry["role_assignment_id"],
+            entry["method"],
+            entry["shots"],
+            entry["support_seed"],
+        )
+        recovered[key] = entry
+    return recovered
+
+
+def _save_multi_seed_checkpoint(
+    checkpoint_state_path: Path,
+    meta_info: dict[str, Any],
+    ordered_results: list[dict[str, Any]],
+    completed_role_assignments: list[str],
+) -> None:
+    payload = {
+        **meta_info,
+        "completed_role_assignments": completed_role_assignments,
+        "total_completed_runs": len(ordered_results),
+        "individual_results": ordered_results,
+    }
+    atomic_write_text(json.dumps(payload, indent=2, allow_nan=False), checkpoint_state_path)
 
 
 def _mean_and_sample_std(values: list[float]) -> tuple[float | None, float | None]:
@@ -388,6 +529,11 @@ def run_multi_seed_evaluation(
     """
     cfg = dict(configuration or {})
     dataset_root = Path(dataset_path)
+    if not dataset_root.is_dir():
+        raise FileNotFoundError(f"Dataset directory does not exist: {dataset_root}")
+    env_info = get_execution_environment_info(cfg.get("device"))
+    resolve_training_device(cfg.get("device"))
+
     _, info = training_data_yaml(dataset_root)
     classes: list[str] = list(info["classes"])
 
@@ -427,10 +573,50 @@ def run_multi_seed_evaluation(
     require_exact_shots = bool(cfg.get("require_exact_shots", False))
     split_prefix = str(cfg.get("split_name") or f"multiseed_{dataset_root.name}")
     runs_root = Path(cfg["runs_root"]) if cfg.get("runs_root") else (_project_root() / "runs")
+    results_dir = Path(cfg["results_dir"]) if cfg.get("results_dir") else (runs_root / "experiments" / split_prefix)
+    results_dir.mkdir(parents=True, exist_ok=True)
+    checkpoint_state_path = results_dir / "multi_seed_checkpoint.json"
+    summary_path = results_dir / "multi_seed_summary.json"
+
+    resume = bool(cfg.get("resume", True)) and not bool(cfg.get("overwrite_results", False)) and not bool(cfg.get("retrain", False))
+    prior_runs = _load_checkpoint_runs(checkpoint_state_path) if resume else {}
+    run_store: dict[tuple[str, str, int, int], dict[str, Any]] = {}
+
+    checkpoint_meta = {
+        "version": 1,
+        "experiment_type": "Multi-seed evaluation",
+        "dataset": dataset_root.name,
+        "dataset_root": str(dataset_root.resolve()),
+        "split_prefix": split_prefix,
+        "model_seed": model_seed,
+        "shots_list": list(shots_list),
+        "support_seeds": list(support_seeds),
+        "methods": list(methods),
+        "calibration_method": "known_tpr_95",
+        "metric_scale": "proportion_0_to_1",
+    }
 
     training_configs = {m: describe_method_training_config(m, cfg) for m in methods}
-    individual_results: list[dict[str, Any]] = []
     role_query_sets: dict[str, str] = {}
+    completed_role_assignments: list[str] = []
+    recovered_runs_count = 0
+    newly_executed_runs_count = 0
+
+    def _ordered_store_values() -> list[dict[str, Any]]:
+        assignment_rank = {a["assignment_id"]: idx for idx, a in enumerate(assignments)}
+        method_rank = {m: idx for idx, m in enumerate(methods)}
+        return [
+            run_store[k]
+            for k in sorted(
+                run_store.keys(),
+                key=lambda k: (
+                    assignment_rank.get(k[0], 999),
+                    k[2],
+                    support_seeds.index(k[3]) if k[3] in support_seeds else k[3],
+                    method_rank.get(k[1], 999),
+                ),
+            )
+        ]
 
     for assignment in assignments:
         role_id = assignment["assignment_id"]
@@ -464,132 +650,193 @@ def run_multi_seed_evaluation(
                 f"known={len(known_query)}, unknown={len(unknown_query)})."
             )
 
-        # Build / train each base model ONCE per (role_assignment, model_seed)
-        base_checkpoints: dict[str, Path] = {}
-        pre_base_acc: dict[str, float | None] = {}
-        for method in methods:
-            if method == "pretrained_resnet18_prototype":
-                base_ckpt = _ensure_pretrained_prototype_checkpoint(
-                    manifest_path, role_split_name, role_cfg, runs_root=runs_root
-                )
-            elif method == "meta_prototype":
-                base_ckpt = _ensure_meta_checkpoint(
-                    manifest_path, role_split_name, role_cfg, runs_root=runs_root
-                )
-            else:
-                base_ckpt = _ensure_conventional_checkpoint(
-                    manifest_path, role_split_name, role_cfg, runs_root=runs_root
-                )
-            base_checkpoints[method] = base_ckpt
-            pre_base_acc[method] = compute_base_accuracy_on_records(base_ckpt, base_query)
-
-        draws_dir = runs_root / "meta_xray" / role_split_name / "draws"
-        draws_dir.mkdir(parents=True, exist_ok=True)
-
+        # Determine which (shots, support_seed, method) tuples still need execution
+        pending_keys: set[tuple[str, str, int, int]] = set()
         for shots in shots_list:
             for support_seed in support_seeds:
-                draw = sample_few_shot_support_draw(
-                    manifest=manifest,
-                    shots=shots,
-                    support_seed=support_seed,
-                    excluded_source_paths=query_bundle["excluded_source_paths"],
-                    excluded_source_hashes=query_bundle["excluded_source_hashes"],
-                    require_exact_shots=require_exact_shots,
-                )
-
                 for method in methods:
-                    base_ckpt = base_checkpoints[method]
-                    adapted_ckpt = draws_dir / f"{method}_{shots}shot_seed{support_seed}.pt"
+                    k = _run_key(role_id, method, shots, support_seed)
+                    prev = prior_runs.get(k)
+                    if prev is not None and _is_valid_completed_result(prev, expected_query_set_id=query_set_id):
+                        run_store[k] = prev
+                        recovered_runs_count += 1
+                    else:
+                        pending_keys.add(k)
 
-                    fs_res = adapt_few_shot_model(
-                        base_checkpoint=base_ckpt,
-                        manifest_path=manifest_path,
-                        novel_class=novel_class,
+        if pending_keys:
+            # Build / train each required base model ONCE per (role_assignment, model_seed)
+            needed_methods = {k[1] for k in pending_keys}
+            base_checkpoints: dict[str, Path] = {}
+            pre_base_acc: dict[str, float | None] = {}
+            for method in methods:
+                if method not in needed_methods:
+                    continue
+                if method == "pretrained_resnet18_prototype":
+                    base_ckpt = _ensure_pretrained_prototype_checkpoint(
+                        manifest_path, role_split_name, role_cfg, runs_root=runs_root
+                    )
+                elif method == "meta_prototype":
+                    base_ckpt = _ensure_meta_checkpoint(
+                        manifest_path, role_split_name, role_cfg, runs_root=runs_root
+                    )
+                else:
+                    base_ckpt = _ensure_conventional_checkpoint(
+                        manifest_path, role_split_name, role_cfg, runs_root=runs_root
+                    )
+                base_checkpoints[method] = base_ckpt
+                pre_base_acc[method] = compute_base_accuracy_on_records(base_ckpt, base_query)
+
+            draws_dir = runs_root / "meta_xray" / role_split_name / "draws"
+            draws_dir.mkdir(parents=True, exist_ok=True)
+
+            for shots in shots_list:
+                for support_seed in support_seeds:
+                    draw_methods = [m for m in methods if _run_key(role_id, m, shots, support_seed) in pending_keys]
+                    if not draw_methods:
+                        continue
+                    draw = sample_few_shot_support_draw(
+                        manifest=manifest,
                         shots=shots,
-                        adapted_checkpoint_path=adapted_ckpt,
-                        method=method,
-                        seed=support_seed,
-                        max_query_per_class=max_query,
-                        explicit_support_by_class=draw["support_by_class"],
-                        explicit_query_records=known_query,
-                    )
-                    cal = calibrate_open_set_threshold(
-                        checkpoint_path=adapted_ckpt,
-                        manifest_path=manifest_path,
-                        threshold=None,
-                        max_per_class=max_query,
-                        save_calibration=True,
-                        calibration_method="known_tpr_95",
-                        target_tpr=0.95,
-                    )
-                    os_res = evaluate_open_set(
-                        checkpoint_path=adapted_ckpt,
-                        manifest_path=manifest_path,
-                        threshold=cal["threshold"],
-                        max_per_class=max_query,
-                        explicit_known_records=known_query,
-                        explicit_unknown_records=unknown_query,
+                        support_seed=support_seed,
+                        excluded_source_paths=query_bundle["excluded_source_paths"],
+                        excluded_source_hashes=query_bundle["excluded_source_hashes"],
+                        require_exact_shots=require_exact_shots,
                     )
 
-                    pre_acc = pre_base_acc[method]
-                    post_acc = fs_res["metrics"]["base_accuracy"]
-                    retention_drop = (
-                        round(float(pre_acc) - float(post_acc), 4)
-                        if pre_acc is not None and post_acc is not None
-                        else None
+                    for method in draw_methods:
+                        k = _run_key(role_id, method, shots, support_seed)
+                        base_ckpt = base_checkpoints[method]
+                        adapted_ckpt = draws_dir / f"{method}_{shots}shot_seed{support_seed}.pt"
+
+                        fs_res = adapt_few_shot_model(
+                            base_checkpoint=base_ckpt,
+                            manifest_path=manifest_path,
+                            novel_class=novel_class,
+                            shots=shots,
+                            adapted_checkpoint_path=adapted_ckpt,
+                            method=method,
+                            seed=support_seed,
+                            max_query_per_class=max_query,
+                            explicit_support_by_class=draw["support_by_class"],
+                            explicit_query_records=known_query,
+                            manifest_data=manifest,
+                        )
+                        cal = calibrate_open_set_threshold(
+                            checkpoint_path=adapted_ckpt,
+                            manifest_path=manifest_path,
+                            threshold=None,
+                            max_per_class=max_query,
+                            save_calibration=True,
+                            calibration_method="known_tpr_95",
+                            target_tpr=0.95,
+                            manifest_data=manifest,
+                        )
+                        os_res = evaluate_open_set(
+                            checkpoint_path=adapted_ckpt,
+                            manifest_path=manifest_path,
+                            threshold=cal["threshold"],
+                            max_per_class=max_query,
+                            explicit_known_records=known_query,
+                            explicit_unknown_records=unknown_query,
+                            manifest_data=manifest,
+                        )
+
+                        pre_acc = pre_base_acc[method]
+                        post_acc = fs_res["metrics"]["base_accuracy"]
+                        retention_drop = (
+                            round(float(pre_acc) - float(post_acc), 4)
+                            if pre_acc is not None and post_acc is not None
+                            else None
+                        )
+
+                        entry = {
+                            "completed": True,
+                            "dataset": dataset_root.name,
+                            "dataset_root": str(dataset_root.resolve()),
+                            "role_assignment_id": role_id,
+                            "base_classes": list(base_classes),
+                            "novel_class": novel_class,
+                            "unknown_class": unknown_class,
+                            "method": method,
+                            "shots": shots,
+                            "support_seed": support_seed,
+                            "support_image_ids": draw["support_image_ids"],
+                            "query_set_id": query_set_id,
+                            "calibration_method": cal["calibration_method"],
+                            "calibration_split": "val",
+                            "threshold": cal["threshold"],
+                            "calibration_metadata": {
+                                "uses_unknown_samples": cal["uses_unknown_samples"],
+                                "target_known_tpr": cal["target_known_tpr"],
+                                "val_known_tpr": cal["val_known_tpr"],
+                                "val_known_count": cal["val_known_count"],
+                                "val_unknown_count": cal["val_unknown_count"],
+                            },
+                            "metric_scale": "proportion_0_to_1",
+                            "metrics": {
+                                "pre_adaptation_base_accuracy": pre_acc,
+                                "post_adaptation_base_accuracy": post_acc,
+                                "retention_drop": retention_drop,
+                                "novel_accuracy": fs_res["metrics"]["novel_accuracy"],
+                                "novel_f1": fs_res["metrics"]["novel_f1"],
+                                "auroc": os_res["auroc"],
+                                "fpr_at_95_tpr": os_res["fpr_at_95_tpr"],
+                                "oscr": os_res["oscr"],
+                                "unknown_detection_rate": os_res["unknown_detection_rate"],
+                                "unknown_false_accept_rate": os_res["unknown_false_accept_rate"],
+                                "closed_set_accuracy": os_res["closed_set_accuracy"],
+                                "accuracy": os_res["accuracy"],
+                                "precision": os_res["precision"],
+                                "recall": os_res["recall"],
+                                "f1": os_res["f1"],
+                                "false_positive_rate": os_res["false_positive_rate"],
+                            },
+                            "training_configuration": training_configs[method],
+                            "adapted_checkpoint": str(adapted_ckpt.resolve()),
+                        }
+                        if not _is_valid_completed_result(entry, expected_query_set_id=query_set_id):
+                            raise ValueError(f"Generated invalid result payload for run key {k}.")
+                        run_store[k] = entry
+                        newly_executed_runs_count += 1
+
+                    # Flush atomically after each support draw (3 methods)
+                    _save_multi_seed_checkpoint(
+                        checkpoint_state_path,
+                        checkpoint_meta,
+                        _ordered_store_values(),
+                        completed_role_assignments,
                     )
 
-                    individual_results.append({
-                        "dataset": dataset_root.name,
-                        "dataset_root": str(dataset_root.resolve()),
-                        "role_assignment_id": role_id,
-                        "base_classes": list(base_classes),
-                        "novel_class": novel_class,
-                        "unknown_class": unknown_class,
-                        "method": method,
-                        "shots": shots,
-                        "support_seed": support_seed,
-                        "support_image_ids": draw["support_image_ids"],
-                        "query_set_id": query_set_id,
-                        "calibration_method": cal["calibration_method"],
-                        "calibration_split": "val",
-                        "threshold": cal["threshold"],
-                        "calibration_metadata": {
-                            "uses_unknown_samples": cal["uses_unknown_samples"],
-                            "target_known_tpr": cal["target_known_tpr"],
-                            "val_known_tpr": cal["val_known_tpr"],
-                            "val_known_count": cal["val_known_count"],
-                            "val_unknown_count": cal["val_unknown_count"],
-                        },
-                        "metric_scale": "proportion_0_to_1",
-                        "metrics": {
-                            "pre_adaptation_base_accuracy": pre_acc,
-                            "post_adaptation_base_accuracy": post_acc,
-                            "retention_drop": retention_drop,
-                            "novel_accuracy": fs_res["metrics"]["novel_accuracy"],
-                            "novel_f1": fs_res["metrics"]["novel_f1"],
-                            "auroc": os_res["auroc"],
-                            "fpr_at_95_tpr": os_res["fpr_at_95_tpr"],
-                            "oscr": os_res["oscr"],
-                            "unknown_detection_rate": os_res["unknown_detection_rate"],
-                            "unknown_false_accept_rate": os_res["unknown_false_accept_rate"],
-                            "closed_set_accuracy": os_res["closed_set_accuracy"],
-                            "accuracy": os_res["accuracy"],
-                            "precision": os_res["precision"],
-                            "recall": os_res["recall"],
-                            "f1": os_res["f1"],
-                            "false_positive_rate": os_res["false_positive_rate"],
-                        },
-                        "training_configuration": training_configs[method],
-                        "adapted_checkpoint": str(adapted_ckpt.resolve()),
-                    })
+        expected_for_role = {
+            _run_key(role_id, m, s, sd)
+            for s in shots_list
+            for sd in support_seeds
+            for m in methods
+        }
+        if expected_for_role.issubset(run_store.keys()):
+            completed_role_assignments.append(role_id)
 
+        _save_multi_seed_checkpoint(
+            checkpoint_state_path,
+            checkpoint_meta,
+            _ordered_store_values(),
+            completed_role_assignments,
+        )
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    individual_results = _ordered_store_values()
     aggregations = _aggregate_multi_seed_results(individual_results)
-    return {
+    final_summary = {
         "experiment_type": "Multi-seed evaluation",
         "dataset": dataset_root.name,
         "dataset_root": str(dataset_root.resolve()),
         "split_prefix": split_prefix,
+        "runs_root": str(runs_root.resolve()),
+        "results_dir": str(results_dir.resolve()),
+        "checkpoint_file": str(checkpoint_state_path.resolve()),
+        "summary_file": str(summary_path.resolve()),
+        "environment": env_info,
         "model_seed": model_seed,
         "shots_list": list(shots_list),
         "support_seeds": list(support_seeds),
@@ -598,6 +845,9 @@ def run_multi_seed_evaluation(
         "metric_scale": "proportion_0_to_1",
         "total_possible_role_assignments": len(all_assignments),
         "evaluated_role_assignments": len(assignments),
+        "completed_role_assignments": completed_role_assignments,
+        "recovered_runs_count": recovered_runs_count,
+        "newly_executed_runs_count": newly_executed_runs_count,
         "role_assignments": assignments,
         "role_query_sets": role_query_sets,
         "training_configurations": training_configs,
@@ -605,6 +855,8 @@ def run_multi_seed_evaluation(
         "aggregations": aggregations,
         "individual_results": individual_results,
     }
+    atomic_write_text(json.dumps(final_summary, indent=2, allow_nan=False), summary_path)
+    return final_summary
 
 
 def run_research_experiment(
@@ -855,10 +1107,10 @@ def run_research_experiment(
                 "false_positive_rate": ext_res["false_positive_rate"],
             })
 
-        avg_f1 = round(sum(d["f1"] or 0.0 for d in domain_results) / len(domain_results), 4)
-        avg_auroc = round(sum(d["auroc"] or 0.0 for d in domain_results) / len(domain_results), 4)
-        avg_fpr95 = round(sum(d["fpr_at_95_tpr"] or 0.0 for d in domain_results) / len(domain_results), 4)
-        avg_oscr = round(sum(d["oscr"] or 0.0 for d in domain_results) / len(domain_results), 4)
+        avg_f1 = _safe_mean_or_none([d["f1"] for d in domain_results])
+        avg_auroc = _safe_mean_or_none([d["auroc"] for d in domain_results])
+        avg_fpr95 = _safe_mean_or_none([d["fpr_at_95_tpr"] for d in domain_results])
+        avg_oscr = _safe_mean_or_none([d["oscr"] for d in domain_results])
         return {
             "experiment_type": experiment_type,
             "split_name": split_name,

@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import random
+import sys
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -75,6 +77,63 @@ def crop_roi_image(
             (cy + bh / 2.0) * h_img,
         )
         return crop_box_xyxy(img, box_xyxy, margin=margin)
+
+
+def resolve_training_device(preferred: str | None = None) -> torch.device:
+    """Select CUDA when available (or an explicitly requested device) with clean CPU fallback."""
+    if preferred:
+        req = preferred.strip().lower()
+        if req.startswith("cuda") and not torch.cuda.is_available():
+            raise RuntimeError(
+                "CUDA device was explicitly requested, but torch.cuda.is_available() is False."
+            )
+        return torch.device(preferred)
+    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+
+def get_execution_environment_info(preferred_device: str | None = None) -> dict[str, Any]:
+    """Return runtime environment details for Colab and local reproducibility."""
+    device = resolve_training_device(preferred_device)
+    cuda_ok = torch.cuda.is_available()
+    gpu_name = torch.cuda.get_device_name(0) if cuda_ok else None
+    return {
+        "python_version": sys.version.split()[0],
+        "torch_version": torch.__version__,
+        "torchvision_version": sys.modules.get("torchvision").__version__ if "torchvision" in sys.modules else None,
+        "cuda_available": cuda_ok,
+        "device": str(device),
+        "gpu_name": gpu_name,
+    }
+
+
+def _set_reproducible_seed(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def _atomic_torch_save(payload: dict[str, Any], path: Path) -> None:
+    """Save a PyTorch checkpoint atomically so interrupted writes cannot corrupt completed checkpoints."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    try:
+        torch.save(payload, tmp_path)
+        os.replace(tmp_path, path)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def _assert_finite_metrics(metrics: dict[str, Any], context: str) -> None:
+    for key, val in metrics.items():
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            if not math.isfinite(float(val)):
+                raise ValueError(f"Non-finite metric '{key}' ({val!r}) encountered in {context}.")
 
 
 class LightConvBackbone(nn.Module):
@@ -241,9 +300,8 @@ def train_episodic_meta_model(
     if len(base_classes) < 2:
         raise ValueError("Episodic meta-training requires at least 2 base classes.")
 
+    _set_reproducible_seed(seed)
     rng = random.Random(seed)
-    torch.manual_seed(seed)
-    np.random.seed(seed)
 
     train_by_cls: dict[str, list[dict[str, Any]]] = {c: [] for c in base_classes}
     for rec in manifest["rois"]["train"]:
@@ -380,7 +438,7 @@ def train_episodic_meta_model(
         "history": history,
         "val_metrics": val_eval,
     }
-    torch.save(payload, checkpoint_path)
+    _atomic_torch_save(payload, checkpoint_path)
     return {
         "checkpoint_path": str(checkpoint_path.resolve()),
         "backbone_name": backbone_name,
@@ -409,8 +467,8 @@ def train_conventional_classifier(
     """
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     base_classes: list[str] = manifest["base_classes"]
+    _set_reproducible_seed(seed)
     rng = random.Random(seed)
-    torch.manual_seed(seed)
 
     train_records: list[tuple[dict[str, Any], int]] = []
     by_cls: dict[str, list[dict[str, Any]]] = {c: [] for c in base_classes}
@@ -483,7 +541,7 @@ def train_conventional_classifier(
         "calibration_info": {"calibrated": False},
         "manifest_path": str(manifest_path.resolve()),
     }
-    torch.save(payload, checkpoint_path)
+    _atomic_torch_save(payload, checkpoint_path)
     return {"checkpoint_path": str(checkpoint_path.resolve()), "base_classes": base_classes}
 
 
@@ -566,7 +624,7 @@ def build_pretrained_prototype_baseline(
         "manifest_path": str(manifest_path.resolve()),
         "val_metrics": val_eval,
     }
-    torch.save(payload, checkpoint_path)
+    _atomic_torch_save(payload, checkpoint_path)
     return {
         "checkpoint_path": str(checkpoint_path.resolve()),
         "method": "pretrained_resnet18_prototype",
@@ -580,16 +638,37 @@ def build_pretrained_prototype_baseline(
     }
 
 
-def load_meta_checkpoint(checkpoint_path: Path) -> tuple[MetaXRayEncoder, dict[str, Any], torch.device]:
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    payload = torch.load(checkpoint_path, map_location=device, weights_only=False)
+def load_meta_checkpoint(
+    checkpoint_path: Path,
+    device_override: str | None = None,
+) -> tuple[MetaXRayEncoder, dict[str, Any], torch.device]:
+    if not checkpoint_path.is_file():
+        raise FileNotFoundError(f"Checkpoint file not found: {checkpoint_path}")
+    device = resolve_training_device(device_override)
+    try:
+        payload = torch.load(checkpoint_path, map_location=device, weights_only=False)
+    except Exception as exc:
+        raise ValueError(f"Failed to load checkpoint '{checkpoint_path}': {exc}") from exc
+    if not isinstance(payload, dict) or "state_dict" not in payload:
+        raise ValueError(f"Corrupt or invalid checkpoint payload in '{checkpoint_path}': missing 'state_dict'.")
+    if "prototypes" not in payload and "head_state_dict" not in payload:
+        raise ValueError(
+            f"Corrupt or invalid checkpoint payload in '{checkpoint_path}': missing 'prototypes' and 'head_state_dict'."
+        )
+    backbone_name = str(payload.get("backbone_name", "resnet18"))
+    use_projector = bool(payload.get("use_projector", True))
+    expected_dim = int(payload.get("embedding_dim", EMBEDDING_DIM))
     model = MetaXRayEncoder(
-        backbone_name=payload.get("backbone_name", "resnet18"),
-        embedding_dim=payload.get("embedding_dim", EMBEDDING_DIM),
+        backbone_name=backbone_name,
+        embedding_dim=expected_dim,
         use_pretrained=False,
-        use_projector=bool(payload.get("use_projector", True)),
+        use_projector=use_projector,
         strict_pretrained=False,
     ).to(device)
+    if model.embedding_dim != expected_dim:
+        raise ValueError(
+            f"Checkpoint embedding_dim mismatch in '{checkpoint_path}': expected {expected_dim}, constructed {model.embedding_dim}."
+        )
     model.load_state_dict(payload["state_dict"])
     model.use_pretrained = bool(payload.get("use_pretrained", False))
     model.pretrained_weights = payload.get("pretrained_weights")
@@ -883,6 +962,7 @@ def adapt_few_shot_model(
     max_query_per_class: int = 120,
     explicit_support_by_class: dict[str, list[dict[str, Any]]] | None = None,
     explicit_query_records: list[dict[str, Any]] | None = None,
+    manifest_data: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
     Adapt a trained base checkpoint to a novel prohibited-object class using K=1/5/10 shots
@@ -898,11 +978,12 @@ def adapt_few_shot_model(
     }
     base_classes: list[str] = list(payload.get("base_classes", []))
 
-    manifest = (
-        json.loads(manifest_path.read_text(encoding="utf-8"))
-        if manifest_path and manifest_path.is_file()
-        else None
-    )
+    if manifest_data is not None:
+        manifest = manifest_data
+    elif manifest_path and manifest_path.is_file():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    else:
+        manifest = None
     if manifest is not None and novel_class in set(manifest.get("unknown_classes", [])):
         raise ValueError(
             f"Class '{novel_class}' is designated as an unknown open-set class and cannot be adapted."
@@ -1317,6 +1398,7 @@ def calibrate_open_set_threshold(
     save_calibration: bool = True,
     calibration_method: str = "known_tpr_95",
     target_tpr: float = 0.95,
+    manifest_data: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
     Calibrate the open-set rejection threshold strictly on source validation ('val')
@@ -1336,7 +1418,7 @@ def calibrate_open_set_threshold(
     if not known_classes:
         raise ValueError("Checkpoint has no class prototypes or head classes.")
 
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest = manifest_data if manifest_data is not None else json.loads(manifest_path.read_text(encoding="utf-8"))
     cal_known, cal_unknown = _gather_split_known_unknown(
         manifest, split_key="val", known_classes=known_classes, max_per_class=max_per_class
     )
@@ -1415,7 +1497,7 @@ def calibrate_open_set_threshold(
             "val_known_count": len(cal_k_scored),
             "val_unknown_count": val_unknown_count,
         }
-        torch.save(payload, checkpoint_path)
+        _atomic_torch_save(payload, checkpoint_path)
 
     return {
         "threshold": selected_threshold,
@@ -1439,6 +1521,7 @@ def evaluate_open_set(
     max_per_class: int = 120,
     explicit_known_records: list[dict[str, Any]] | None = None,
     explicit_unknown_records: list[dict[str, Any]] | None = None,
+    manifest_data: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
     Evaluate a checkpoint strictly on the held-out 'test' split using either an explicit
@@ -1468,7 +1551,7 @@ def evaluate_open_set(
         test_known = [r for r in explicit_known_records if r["class_name"] in known_classes]
         test_unknown = list(explicit_unknown_records)
     else:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest = manifest_data if manifest_data is not None else json.loads(manifest_path.read_text(encoding="utf-8"))
         test_known, test_unknown = _gather_split_known_unknown(
             manifest, split_key="test", known_classes=known_classes, max_per_class=max_per_class
         )
@@ -1515,7 +1598,7 @@ def evaluate_open_set(
     oscr, oscr_curve = _compute_oscr(test_k_scored, test_u_scored)
     open_cls_metrics = _compute_classification_metrics(y_true_open, y_pred_open, all_cm_labels)
 
-    return {
+    out_metrics = {
         "threshold": selected_threshold,
         "calibration_mode": calibration_mode,
         "calibration_method": calibration_method_used,
@@ -1539,6 +1622,8 @@ def evaluate_open_set(
         },
         "oscr_curve": oscr_curve,
     }
+    _assert_finite_metrics(out_metrics, context="evaluate_open_set")
+    return out_metrics
 
 
 def calibrate_and_evaluate_open_set(
