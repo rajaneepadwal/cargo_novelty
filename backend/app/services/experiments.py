@@ -301,12 +301,14 @@ def run_research_experiment(
                 max_query_per_class=max_query,
             )
         threshold = configuration.get("threshold")
+        cal_method = str(configuration.get("calibration_method", "known_tpr_95"))
         cal = calibrate_open_set_threshold(
             checkpoint_path=adapted_path,
             manifest_path=manifest_path,
             threshold=float(threshold) if threshold is not None else None,
             max_per_class=max_query,
             save_calibration=True,
+            calibration_method=cal_method,
         )
         os_res = evaluate_open_set(
             checkpoint_path=adapted_path,
@@ -315,7 +317,11 @@ def run_research_experiment(
             max_per_class=max_query,
         )
         os_res["calibration_mode"] = cal["calibration_mode"]
+        os_res["calibration_method"] = cal["calibration_method"]
         os_res["calibration_split"] = "val"
+        os_res["uses_unknown_samples"] = cal["uses_unknown_samples"]
+        os_res["target_known_tpr"] = cal["target_known_tpr"]
+        os_res["val_known_tpr"] = cal["val_known_tpr"]
         os_res["val_known_count"] = cal["val_known_count"]
         os_res["val_unknown_count"] = cal["val_unknown_count"]
         os_res["experiment_type"] = experiment_type
@@ -341,12 +347,14 @@ def run_research_experiment(
             )
 
         # Calibrate and freeze the threshold strictly once on source validation data
+        cal_method = str(configuration.get("calibration_method", "known_tpr_95"))
         cal = calibrate_open_set_threshold(
             checkpoint_path=adapted_path,
             manifest_path=manifest_path,
             threshold=None,
             max_per_class=max_query,
             save_calibration=True,
+            calibration_method=cal_method,
         )
         frozen_threshold = cal["threshold"]
 
@@ -368,6 +376,7 @@ def run_research_experiment(
                 "recall": res["recall"],
                 "f1": res["f1"],
                 "auroc": res["auroc"],
+                "fpr_at_95_tpr": res["fpr_at_95_tpr"],
                 "oscr": res["oscr"],
                 "unknown_detection_rate": res["unknown_detection_rate"],
                 "false_positive_rate": res["false_positive_rate"],
@@ -398,6 +407,7 @@ def run_research_experiment(
                 "recall": ext_res["recall"],
                 "f1": ext_res["f1"],
                 "auroc": ext_res["auroc"],
+                "fpr_at_95_tpr": ext_res["fpr_at_95_tpr"],
                 "oscr": ext_res["oscr"],
                 "unknown_detection_rate": ext_res["unknown_detection_rate"],
                 "false_positive_rate": ext_res["false_positive_rate"],
@@ -405,16 +415,21 @@ def run_research_experiment(
 
         avg_f1 = round(sum(d["f1"] or 0.0 for d in domain_results) / len(domain_results), 4)
         avg_auroc = round(sum(d["auroc"] or 0.0 for d in domain_results) / len(domain_results), 4)
+        avg_fpr95 = round(sum(d["fpr_at_95_tpr"] or 0.0 for d in domain_results) / len(domain_results), 4)
         avg_oscr = round(sum(d["oscr"] or 0.0 for d in domain_results) / len(domain_results), 4)
         return {
             "experiment_type": experiment_type,
             "split_name": split_name,
             "frozen_threshold": frozen_threshold,
             "calibration_split": "val",
+            "calibration_method": cal["calibration_method"],
+            "uses_unknown_samples": cal["uses_unknown_samples"],
+            "val_known_tpr": cal["val_known_tpr"],
             "precision": domain_results[0]["precision"],
             "recall": domain_results[0]["recall"],
             "f1": avg_f1,
             "auroc": avg_auroc,
+            "fpr_at_95_tpr": avg_fpr95,
             "oscr": avg_oscr,
             "unknown_detection_rate": domain_results[0]["unknown_detection_rate"],
             "false_positive_rate": domain_results[0]["false_positive_rate"],
@@ -477,12 +492,14 @@ def run_research_experiment(
         )
 
         # 4. Proposed Meta-XRay (calibrate threshold once on 'val', freeze, evaluate on 'test')
+        cal_method = str(configuration.get("calibration_method", "known_tpr_95"))
         cal = calibrate_open_set_threshold(
             checkpoint_path=meta_ft_path,
             manifest_path=manifest_path,
             threshold=None,
             max_per_class=max_query,
             save_calibration=True,
+            calibration_method=cal_method,
         )
         meta_open_os = evaluate_open_set(
             checkpoint_path=meta_ft_path,
@@ -530,6 +547,7 @@ def run_research_experiment(
                 "f1": conv_base_eval["f1"],
                 "novel_accuracy": 0.0,
                 "auroc": conv_base_eval["auroc"],
+                "fpr_at_95_tpr": conv_base_eval["fpr_at_95_tpr"],
                 "oscr": conv_base_eval["oscr"],
                 "unknown_detection_rate": conv_base_eval["unknown_detection_rate"],
                 "false_positive_rate": conv_base_eval["false_positive_rate"],
@@ -541,6 +559,7 @@ def run_research_experiment(
                 "f1": conv_ft_os["f1"],
                 "novel_accuracy": conv_ft["metrics"]["novel_accuracy"],
                 "auroc": conv_ft_os["auroc"],
+                "fpr_at_95_tpr": conv_ft_os["fpr_at_95_tpr"],
                 "oscr": conv_ft_os["oscr"],
                 "unknown_detection_rate": conv_ft_os["unknown_detection_rate"],
                 "false_positive_rate": conv_ft_os["false_positive_rate"],
@@ -552,6 +571,7 @@ def run_research_experiment(
                 "f1": meta_closed_os["f1"],
                 "novel_accuracy": meta_ft["metrics"]["novel_accuracy"],
                 "auroc": meta_closed_os["auroc"],
+                "fpr_at_95_tpr": meta_closed_os["fpr_at_95_tpr"],
                 "oscr": meta_closed_os["oscr"],
                 "unknown_detection_rate": meta_closed_os["unknown_detection_rate"],
                 "false_positive_rate": meta_closed_os["false_positive_rate"],
@@ -563,6 +583,7 @@ def run_research_experiment(
                 "f1": meta_open_os["f1"],
                 "novel_accuracy": meta_ft["metrics"]["novel_accuracy"],
                 "auroc": meta_open_os["auroc"],
+                "fpr_at_95_tpr": meta_open_os["fpr_at_95_tpr"],
                 "oscr": meta_open_os["oscr"],
                 "unknown_detection_rate": meta_open_os["unknown_detection_rate"],
                 "false_positive_rate": meta_open_os["false_positive_rate"],
@@ -576,12 +597,16 @@ def run_research_experiment(
             "shots": shots,
             "frozen_threshold": cal["threshold"],
             "calibration_split": "val",
+            "calibration_method": cal["calibration_method"],
+            "uses_unknown_samples": cal["uses_unknown_samples"],
+            "val_known_tpr": cal["val_known_tpr"],
             "comparison_protocol": {
                 "conventional_scoring": "linear_head_logits_softmax_msp",
                 "meta_learning_scoring": "l2_prototype_cosine_similarity",
                 "support_pool_shared": True,
                 "query_split": "test",
                 "calibration_split": "val",
+                "calibration_method": cal["calibration_method"],
             },
             "precision": meta_open_os["precision"],
             "recall": meta_open_os["recall"],
